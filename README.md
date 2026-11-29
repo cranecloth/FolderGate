@@ -1,6 +1,7 @@
 # FolderGate
 
 ![FolderGate icon](Assets/FolderGate-icon.png)
+![alt text](image.png)
 
 A lightweight Windows tool that locks folders behind a master password. Single exe, no service, no network, no runtime dependencies.
 
