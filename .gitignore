@@ -1,0 +1,13 @@
+.workbuddy/
+__pycache__/
+*.pyc
+*.log
+*.tmp
+
+# Compiled self-test binaries (build scripts recreate them)
+selftest/*.exe
+
+# Debug previews generated during development
+Assets/shell-check*.png
+Assets/icon-sizes-preview.png
+Assets/exe-icon-preview.png
