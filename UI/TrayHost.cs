@@ -44,6 +44,12 @@ namespace FolderGate.UI
 
         private void OnExit()
         {
+            if (_main.IsBusy)
+            {
+                MessageBox.Show("正在进行加锁/解锁，请等状态栏显示完成后再退出。", "FolderGate",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             _main.LockAll(true);
             var handler = ExitRequested;
             if (handler != null) handler(this, EventArgs.Empty);

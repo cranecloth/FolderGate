@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows.Forms;
 using FolderGate.Core;
 
@@ -14,6 +15,7 @@ namespace FolderGate.UI
         private readonly PasswordService _pwd;
         private readonly LockService _lockSvc;
         private readonly AppConfig _cfg;
+        private volatile bool _busy;
 
         private ListView lst;
         private Panel toolbar;
@@ -27,6 +29,7 @@ namespace FolderGate.UI
         public AppConfig Config { get { return _cfg; } }
         public LockService LockService { get { return _lockSvc; } }
         public PasswordService PasswordService { get { return _pwd; } }
+        public bool IsBusy { get { return _busy; } }
 
         public event EventHandler LockAllCompleted;
 
@@ -362,14 +365,49 @@ namespace FolderGate.UI
             LockItem(item);
         }
 
+        private bool BeginBusy(string message)
+        {
+            if (_busy) return false;
+            _busy = true;
+            Cursor = Cursors.WaitCursor;
+            if (!string.IsNullOrEmpty(message)) lblStatus.Text = message;
+            return true;
+        }
+
+        private void EndBusy()
+        {
+            _busy = false;
+            Cursor = Cursors.Default;
+        }
+
         public void LockItem(ProtectedFolder item)
         {
-            Cursor = Cursors.WaitCursor;
-            LockResult r = _lockSvc.LockItem(item, _cfg);
-            Cursor = Cursors.Default;
+            if (item == null || !BeginBusy("正在加锁：" + item.Path)) return;
+
+            // 先在界面上标记“加锁中”，避免大文件夹传播 ACL 时看起来像卡死。
+            item.Status = FolderStatuses.Locking;
             RefreshList();
-            if (!r.Ok) MessageBox.Show(this, r.Message, "加锁失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            else lblStatus.Text = "已锁定：" + item.Path;
+
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                LockResult r;
+                try { r = _lockSvc.LockItem(item, _cfg); }
+                catch (Exception ex) { r = LockResult.Fail("加锁失败：" + ex.Message); }
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        EndBusy();
+                        RefreshList();
+                        if (!r.Ok)
+                            MessageBox.Show(this, r.Message, "加锁失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        else
+                            lblStatus.Text = "已锁定：" + item.Path;
+                    }));
+                }
+                catch { /* 窗口已关闭 */ }
+            });
         }
 
         private void UnlockSelected()
@@ -403,19 +441,38 @@ namespace FolderGate.UI
             RefreshConfig();
             item = _cfg.Folders.FirstOrDefault(f => f.Id == item.Id);
             if (item == null) return;
-            Cursor = Cursors.WaitCursor;
-            LockResult r = _lockSvc.UnlockItem(item, _cfg);
-            Cursor = Cursors.Default;
-            if (r.Ok && tempMode != TempModes.None)
-            {
-                item.Status = FolderStatuses.TempUnlocked;
-                item.TempMode = tempMode;
-                item.TempExpireUtc = tempExpire;
-                _store.Save(_cfg);
-            }
+            if (!BeginBusy("正在解锁：" + item.Path)) return;
+
+            item.Status = FolderStatuses.Unlocking;
             RefreshList();
-            if (!r.Ok) MessageBox.Show(this, r.Message, "解锁失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            else lblStatus.Text = r.Message ?? "已解锁：" + item.Path;
+
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                LockResult r;
+                try { r = _lockSvc.UnlockItem(item, _cfg); }
+                catch (Exception ex) { r = LockResult.Fail("解锁失败：" + ex.Message); }
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        EndBusy();
+                        if (r.Ok && tempMode != TempModes.None)
+                        {
+                            item.Status = FolderStatuses.TempUnlocked;
+                            item.TempMode = tempMode;
+                            item.TempExpireUtc = tempExpire;
+                            _store.Save(_cfg);
+                        }
+                        RefreshList();
+                        if (!r.Ok)
+                            MessageBox.Show(this, r.Message, "解锁失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        else
+                            lblStatus.Text = r.Message ?? "已解锁：" + item.Path;
+                    }));
+                }
+                catch { /* 窗口已关闭 */ }
+            });
         }
 
         /// <summary>
@@ -424,20 +481,43 @@ namespace FolderGate.UI
         /// </summary>
         public void LockAll(bool auto)
         {
-            int count = 0;
-            Cursor = Cursors.WaitCursor;
-            foreach (var item in _cfg.Folders.ToList())
-            {
-                bool skip = auto ? UnlockPolicy.ShouldSkipOnAutoLock(item) : UnlockPolicy.ShouldSkipOnManualLockAll(item);
-                if (skip) continue;
-                var r = _lockSvc.LockItem(item, _cfg);
-                if (r.Ok) count++;
-            }
-            Cursor = Cursors.Default;
+            if (!BeginBusy(auto ? "正在自动重锁…" : "正在全部锁定…")) return;
+
+            var targets = _cfg.Folders.ToList().Where(item =>
+                auto ? !UnlockPolicy.ShouldSkipOnAutoLock(item)
+                     : !UnlockPolicy.ShouldSkipOnManualLockAll(item)).ToList();
+            foreach (var item in targets) item.Status = FolderStatuses.Locking;
             RefreshList();
-            lblStatus.Text = (auto ? "自动锁定完成，共处理 " : "已全部锁定，共处理 ") + count + " 项。";
-            var handler = LockAllCompleted;
-            if (handler != null) handler(this, EventArgs.Empty);
+
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                int count = 0;
+                var failures = new List<string>();
+                foreach (var item in targets)
+                {
+                    LockResult r;
+                    try { r = _lockSvc.LockItem(item, _cfg); }
+                    catch (Exception ex) { r = LockResult.Fail(ex.Message); }
+                    if (r.Ok) count++;
+                    else failures.Add(item.Path + "：" + r.Message);
+                }
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        EndBusy();
+                        RefreshList();
+                        lblStatus.Text = (auto ? "自动锁定完成，共处理 " : "已全部锁定，共处理 ") + count + " 项。";
+                        var handler = LockAllCompleted;
+                        if (handler != null) handler(this, EventArgs.Empty);
+                        if (failures.Count > 0)
+                            MessageBox.Show(this, string.Join("\r\n", failures), "部分项目锁定失败",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }));
+                }
+                catch { /* 窗口已关闭 */ }
+            });
         }
 
         private void OpenSelected()

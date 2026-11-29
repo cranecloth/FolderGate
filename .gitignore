@@ -4,9 +4,6 @@ __pycache__/
 *.log
 *.tmp
 
-# Compiled self-test binaries (build scripts recreate them)
-selftest/*.exe
-
 # Debug previews generated during development
 Assets/shell-check*.png
 Assets/icon-sizes-preview.png
